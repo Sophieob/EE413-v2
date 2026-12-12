@@ -18,6 +18,20 @@ The project combines camera-based object detection, camera-to-robot calibration,
 
 See the workcell layout and software architecture diagrams in the repository for the physical arrangement and main software/data flows.
 
+## Workcell diagrams
+
+### Physical workcell layout
+
+This diagram shows the UR5e base, conveyor, camera field of view, pick area, drop pallets, and the illustrated reach limits.
+
+![UR5e sorting workcell layout](readme-images/workcell-layout.webp)
+
+### Software architecture
+
+This diagram shows the perception and sorting flow, robot-motion components, and setup/calibration data flow.
+
+![UR5e sorting software architecture](readme-images/software-architecture.webp)
+
 ## Main files
 
 | File | Purpose |
