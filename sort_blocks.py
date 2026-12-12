@@ -1,26 +1,5 @@
 #!/usr/bin/env python3
-"""
-UR5e sorting: RealSense camera -> positions of coloured 4 cm cubes and of white cans standing upright
--> UR5e picks each one and puts it at its drop position (cubes stacked per colour, cans in a row).
- 
-    python sort_blocks.py calibrate  one-off: camera-to-robot calibration (skip if you already have a matrix)
-    python sort_blocks.py setup      one-off: workspace box, HOME pose, drop positions
-    python sort_blocks.py setup --drops  re-teach only the drop positions (three colours + the can)
-    python sort_blocks.py check      no robot/camera: how good is the calibration, is the taught HOME vertical?
-    python sort_blocks.py detect     camera only: live block positions in robot-base coordinates
-    python sort_blocks.py gripper    open/close test with the cube and can .urp programs
-    python sort_blocks.py conveyor   run the conveyor once (test)
-    python sort_blocks.py run        sort the blocks (asks before every pick)
-    python sort_blocks.py run --auto sort without asking (Q in the window aborts)
-    python sort_blocks.py run --hover only hover above each block (no gripping) to see where the arm goes
- 
-Objects and tools (add to setup / detect / gripper / run):
-    --cubes              cubes only (RG2 gripper)
-    --cans --tool soft   cans only, with the OnRobot soft gripper (own setup file robot_setup_soft.json)
-    (neither)            cubes and cans together with the RG2
- 
-On the Mac start it through run_sorting.sh (it handles sudo and the camera start-up problem).
-"""
+
 import argparse
 import json
 import math
@@ -35,89 +14,87 @@ import warnings
 import cv2
 import numpy as np
  
-warnings.filterwarnings("ignore", message=".*encountered in matmul")   # spurious on macOS/Accelerate
+warnings.filterwarnings("ignore", message=".*encountered in matmul")   # silences a NumPy warning on macOS
  
-# ============================================================== SETTINGS
+# SETTINGS
 ROBOT_IP = "192.168.77.2"
 CALIBRATION_FILES = ["hand_eye_calibration.json", "hand_eye_calibration.npy", "hand_eye_calibration.txt"]
-                                                # 4x4 camera (colour) frame -> robot base, metres; 'calibrate' writes the .json
+                                                # 4x4 camera (colour) to robot base transform in metres. 'calibrate' writes the .json
 OPEN_PROGRAM = "OpenRG2_12.urp"                 # gripper programs saved on the pendant
 CLOSE_PROGRAM = "CloseRG2_12.urp"
 SETUP_FILE = "robot_setup.json"
 ROI_FILE = "workspace_roi.json"
 LOCK_FILE = ".robot_active"
  
-GRIPPER_SECONDS = 3.0        # a gripper program is stopped after this long (covers programs that loop forever)
-BLOCK_SIZE = 0.04            # m, cube edge
-TABLE_Z_OVERRIDE = None      # robot-base Z of the table in m; None = measure with the camera
-TCP_OFFSET = None            # e.g. [0, 0, 0.17, 0, 0, 0]; None = use the TCP set on the robot
-GRIP_YAW_DEG = 0.0           # rotate the gripper about vertical (use 90 if the fingers close the wrong way)
-TCP_Z_OFFSET = 0.0           # m, grip this much higher (+) / lower (-) than the block centre
-GRIP_X_OFFSET = 0.0          # m, shift every grasp in robot X (+ = toward the camera in your set-up)
-GRIP_Y_OFFSET = 0.0          # m, shift every grasp in robot Y (+ = right in the camera image)
-MAX_STACK = 4                # drop positions are checked for this many stacked blocks before the arm moves
-DROP_REACH_MAX = 0.80        # m, shoulder-to-point distance a drop (and the point above it) may have
-MIN_TCP_HEIGHT = 0.010       # m, the TCP never goes lower than this above the table
-HOVER_HEIGHT = 0.15          # m above the table when travelling over blocks (raised automatically to clear cans)
-PLACE_HOVER = 0.10           # m above the drop position when travelling there
-PLACE_STEP = (0.0, 0.0, BLOCK_SIZE + 0.003)   # shift for each further block of a colour (default: stack)
-CLEARANCE = 0.07             # m, preferred centre distance to the nearest other block
-CLEARANCE_MIN = 0.055        # m, below this (gap under ~1.5 cm) a block is never picked
-HOVER_TEST_HEIGHT = 0.06     # m above the grasp height for run --hover
-CAL_MARGIN = 0.04            # m, a target this far outside the calibrated area is not trusted
-PLACE_ZONE_RADIUS = 0.10     # m, detections this close to a drop position are ignored
-REACH_MIN, REACH_MAX = 0.25, 0.80   # m, allowed horizontal distance from the robot base axis
+GRIPPER_SECONDS = 3.0        # gripper program is stopped after this long (s)
+BLOCK_SIZE = 0.04            # cube edge (m)
+TABLE_Z_OVERRIDE = None      # table Z in the robot base frame (m). None = measure it with the camera
+TCP_OFFSET = None            # e.g. [0, 0, 0.17, 0, 0, 0]. None = use the TCP from calibration / setup
+GRIP_YAW_DEG = 0.0           # rotates the gripper about vertical (try 90 if the fingers close the wrong way)
+TCP_Z_OFFSET = 0.0           # grip higher (+) or lower (-) than the block centre
+GRIP_X_OFFSET = 0.0          # shifts every grip along robot X (+ is towards the camera on our setup)
+GRIP_Y_OFFSET = 0.0          # shifts every grip along robot Y (+ is right in the image)
+MAX_STACK = 4                # stack height allowed for when checking drop positions
+DROP_REACH_MAX = 0.80        # max shoulder distance for a drop point and the point above it
+MIN_TCP_HEIGHT = 0.010       # TCP never goes lower than this above the table
+HOVER_HEIGHT = 0.15          # travel height over the blocks (raised automatically to clear cans)
+PLACE_HOVER = 0.10           # hover height above the drop point
+PLACE_STEP = (0.0, 0.0, BLOCK_SIZE + 0.003)   # offset for each extra block of a colour (stacks by default)
+CLEARANCE = 0.07             # preferred centre distance to the nearest block
+CLEARANCE_MIN = 0.055        # closer than this (gap under 1.5 cm) and the block is skipped
+HOVER_TEST_HEIGHT = 0.06     # extra height for 'run --hover'
+CAL_MARGIN = 0.04            # reject targets this far outside the calibrated area
+PLACE_ZONE_RADIUS = 0.10     # ignore detections this close to a drop point
+REACH_MIN, REACH_MAX = 0.25, 0.80   # allowed horizontal distance from the base axis
  
-# ---- second object type: a can (e.g. 500 ml Monster), always standing upright. Found with the depth camera.
+# ---- second object type: a can (e.g. 500 ml Monster), always standing upright
 ENABLE_CAN = True
-CAN_HEIGHT = 0.168           # m, measure your can
-CAN_GRIP_HEIGHT = 0.130      # m above the table where the fingers close on the can. 'setup' measures this when
-                             # you teach the can drop position; this value is only used if that is missing.
-CAN_SEG_MIN = 0.055          # m, depth points higher than this above the table belong to tall objects
-                             # (cube tops are at 0.04 m, so cubes never merge into a can's outline)
-CAN_MIN_HEIGHT = 0.12        # m, a tall object must reach at least this high to count as a can
-CAN_MIN_AREA, CAN_MAX_AREA = 300, 25000   # pixels, size of the can's outline in the image
-CAN_CLEARANCE_MIN = 0.09     # m, centre distance between a can and anything else, below which neither is picked
-CAN_ROW_SPACING = 0.09      # m, each further can is put down this far from the previous one, in a row that
-                             # runs straight away from the robot base (so the row never runs into the robot)
-MAX_CANS = 3                 # number of can places checked at start-up
-CAN_RELEASE_LIFT = 0.005     # m, let go of the can this much higher than taught (so it is not pushed into the table)
-CAN_TOP_CLEARANCE = 0.05     # m, fingertips stay at least this far above a can top when passing over it
-CAN_CARRY_CLEARANCE = 0.03   # m, a carried can's bottom stays this far above the top of any standing can
-CAN_OPEN_PROGRAM = "OpenRG2Can.urp"     # gripper programs for the can (set from TOOLS below by --tool)
+CAN_HEIGHT = 0.168           # measure your own can
+CAN_GRIP_HEIGHT = 0.130      # height above the table where the fingers close. Only used if 'setup' has
+                             # not saved a taught value
+CAN_SEG_MIN = 0.055          # depth points higher than this count as tall objects
+                             # (cube tops are at 0.04 m, so cubes don't merge into a can)
+CAN_MIN_HEIGHT = 0.12        # minimum height to count as a can
+CAN_MIN_AREA, CAN_MAX_AREA = 300, 25000   # can outline size in pixels
+CAN_CLEARANCE_MIN = 0.09     # minimum centre distance between a can and anything else
+CAN_ROW_SPACING = 0.09      # spacing between cans in row mode. The row runs away from the
+                             # robot base so it doesn't run into the robot
+MAX_CANS = 3                 # number of can places in row mode
+CAN_RELEASE_LIFT = 0.005     # release slightly above the taught height so the can doesn't hit the table
+CAN_TOP_CLEARANCE = 0.05     # fingertip clearance when passing over a can
+CAN_CARRY_CLEARANCE = 0.03   # gap between a carried can and the tops of standing cans
+CAN_OPEN_PROGRAM = "OpenRG2Can.urp"     # gripper programs for cans
 CAN_CLOSE_PROGRAM = "CloseRG2Can.urp"
-CAN_GRIPPER_SECONDS = 10.0  # the can programs may move slowly (low force = slow fingers); never cut them short.
-                             # A program that finishes earlier is not waited for.
-CAN_DROP_HOVER = 0.10       # m, the arm comes down onto / leaves the bin drop point from this far above it
-CAN_SAME_SPOT = 0.04         # m, a can seen this close to where it was picked means the pick failed
-# ---- conveyor at the red drop position: switched on through a controller digital output after each red block
+CAN_GRIPPER_SECONDS = 10.0  # max run time for the can gripper programs (s)
+CAN_DROP_HOVER = 0.10       # the arm comes down to the bin drop point from this high
+CAN_SAME_SPOT = 0.04         # a can still seen this close to where it was picked means the pick failed
+# ---- conveyor at the red drop point, switched by a controller digital output
 CONVEYOR_ENABLED = True
-CONVEYOR_COLOR = "red"       # blocks of this colour are put on the conveyor (never stacked: the belt takes them away)
-CONVEYOR_OUTPUT = 0          # standard digital output DO0 on the control box
-CONVEYOR_SECONDS = 6.0       # how long the belt runs after each block
+CONVEYOR_COLOR = "red"       # blocks of this colour go onto the belt
+CONVEYOR_OUTPUT = 0          # digital output number
+CONVEYOR_SECONDS = 6.0       # belt run time (s)
  
-# ---- tools. --tool picks one; every tool keeps its own taught positions in its own setup file.
+# ---- tools. Select with --tool. Each keeps its taught positions in its own setup file
 TOOLS = {
     "rg2":  {"setup": "robot_setup.json",      "can_open": "OpenRG2Can.urp", "can_close": "CloseRG2Can.urp",
              "can_clearance": 0.09},
     "soft": {"setup": "robot_setup_soft.json", "can_open": "OpenSG.urp",     "can_close": "CloseSG.urp",
-             "can_clearance": 0.11},     # the soft gripper's fingers spread wider around the can
+             "can_clearance": 0.11},     # the soft fingers spread wider around a can
 }
 TOOL = "rg2"
 ENABLE_CUBES = True
-ROBOT_IGNORE_RADIUS = 0.18   # m, tall things this close to the base axis are the robot itself, not cans
-CAN_DEPTH_AGREE = 0.08      # m, the can's position from its outline and from its depth points must agree this well;
-                             # things far behind the workspace (boxes, frames) fail this test
-ROBOT_POINT_RADIUS = 0.13    # m, depth points this close to the base axis are the robot's base column; they are
-                             # removed before outlining, so a can standing next to the base is not merged with it
-CAN_ROI_EXTRA_PX = 150       # pixels, the can search reaches this far above the workspace box (a can's top
-                             # sticks up out of a box drawn around the table)
+ROBOT_IGNORE_RADIUS = 0.18   # a tall object this close to the base axis is the robot itself
+CAN_DEPTH_AGREE = 0.08      # max disagreement between the outline position and the depth position of a can.
+                             # Background things like boxes and frames fail this
+ROBOT_POINT_RADIUS = 0.13    # depth points this close to the base axis belong to the robot column. They are
+                             # removed before outlining so a can next to the base doesn't merge with it
+CAN_ROI_EXTRA_PX = 150       # extra pixels searched above the workspace box, because a can's top
+                             # can stick out above it
  
 SPEED_FAST, ACC_FAST = 0.25, 0.6    # m/s, m/s^2
-SPEED_SLOW, ACC_SLOW = 0.06, 0.3    # descending / releasing
+SPEED_SLOW, ACC_SLOW = 0.06, 0.3    # descending and releasing
 JOINT_SPEED, JOINT_ACC = 0.5, 0.8   # rad/s, rad/s^2
- 
-# OpenCV HSV: hue 0-179, saturation 0-255, value 0-255
+
 COLORS = {
     "red":    [((0, 130, 60), (8, 255, 255)), ((170, 130, 60), (179, 255, 255))],
     "yellow": [((14, 100, 90), (35, 255, 255))],
@@ -127,15 +104,14 @@ MIN_AREA, MAX_AREA = 250, 8000
 EXIT_CAMERA = 75
 WIN = "UR5e sorting"
 KERNEL = np.ones((5, 5), np.uint8)
-CAL_HULL = None          # robot-frame (x, y) outline of the blocks used in 'calibrate'
-CAL_PIXEL_HULL = None    # the same outline in the camera image
+CAL_HULL = None          # outline of the calibration points in robot (x, y)
+CAL_PIXEL_HULL = None    # the same outline in image pixels
  
- 
-# ============================================================== utilities
+# utilities
 def die(message, code=1):
     print(message, flush=True)
     sys.stdout.flush()
-    os._exit(code)           # skips the RealSense shutdown crash on macOS
+    os._exit(code)           # skip normal shutdown, RealSense can crash on exit on macOS
  
  
 def fix_owner(path):
@@ -154,12 +130,12 @@ def save_json(path, data):
  
  
 def load_calibration():
-    """Returns (T, table_z, tcp). T maps camera (colour) frame -> robot base frame in metres.
-    table_z and tcp are only known when the file came from the 'calibrate' command, otherwise None."""
+    """Return (T, table_z, tcp). T maps the camera (colour) frame to the robot base frame, in metres.
+    table_z and tcp are only filled in if the file came from 'calibrate', otherwise they are None."""
     path = next((f for f in CALIBRATION_FILES if os.path.exists(f)), None)
     if path is None:
-        die("No calibration found. Run  ./run_sorting.sh calibrate  or put your 4x4 camera->robot-base "
-            "matrix into hand_eye_calibration.npy / .json / .txt")
+        die("No calibration file found. Run ./run_sorting.sh calibrate, or save your own 4x4 camera->base "
+            "matrix as hand_eye_calibration.npy / .json / .txt")
     table_z, tcp, ext = None, None, os.path.splitext(path)[1].lower()
     if ext == ".npy":
         T = np.load(path)
@@ -182,47 +158,47 @@ def load_calibration():
     if T.size == 12:
         T = np.append(T, [0, 0, 0, 1])
     if T.size != 16:
-        die(f"Calibration must hold a 4x4 matrix, found {T.size} numbers in {path}.")
+        die(f"Found {T.size} numbers in {path}, but the calibration must be a 4x4 matrix.")
     T = T.reshape(4, 4)
     R = T[:3, :3]
     if np.linalg.norm(R @ R.T - np.eye(3)) > 0.05 or abs(np.linalg.det(R) - 1) > 0.05:
-        die(f"The rotation part of the matrix in {path} is not a proper rotation.")
+        die(f"The matrix in {path} does not contain a valid rotation.")
     if np.linalg.norm(T[:3, 3]) > 5:
-        print("Calibration translation looks like millimetres - converting to metres.")
+        print("Translation looks like it is in mm, converting to m.")
         T[:3, 3] /= 1000.0
-    print(f"Calibration loaded from {path}")
+    print(f"Loaded calibration from {path}")
     return T, table_z, tcp
  
  
 def load_setup():
     if not os.path.exists(SETUP_FILE):
-        die(f"'{SETUP_FILE}' not found. Run:  ./run_sorting.sh setup" + (" --tool soft" if TOOL == "soft" else ""))
+        die(f"'{SETUP_FILE}' is missing. Run:  ./run_sorting.sh setup" + (" --tool soft" if TOOL == "soft" else ""))
     s = json.load(open(SETUP_FILE))
     for key in ("home_pose", "home_q", "place"):
         if key not in s:
-            die(f"'{SETUP_FILE}' is incomplete. Run setup again.")
+            die(f"'{SETUP_FILE}' is incomplete, run setup again.")
     flags = " --tool soft" if TOOL == "soft" else ""
     for c in (COLORS if ENABLE_CUBES else ()):
         if c not in s["place"]:
-            die(f"No drop position for {c}. Run setup again.")
+            die(f"No drop position saved for {c}, run setup again.")
     if ENABLE_CAN and "can" not in s["place"]:
-        die(f"No can place in {SETUP_FILE}. Run:  ./run_sorting.sh setup --drops{flags}")
+        die(f"No can position in {SETUP_FILE}. Run:  ./run_sorting.sh setup --drops{flags}")
     return s
  
  
 def travel_height():
-    """Height above the table (fingertips) for travelling over the workspace: clears cubes and standing cans."""
+    """Fingertip height above the table for moving across the workspace, high enough for cubes and cans."""
     return max(HOVER_HEIGHT, CAN_HEIGHT + CAN_TOP_CLEARANCE) if ENABLE_CAN else HOVER_HEIGHT
  
  
 def can_grip_height(setup):
-    """Flange height for gripping a can, measured from the calibration's table level (taught in setup)."""
+    """Flange height above the calibrated table level for gripping a can (taught in setup)."""
     return float((setup or {}).get("can_grip_height", CAN_GRIP_HEIGHT))
  
  
 def tool_offset(setup):
-    """How much higher the flange must be for this tool's fingertips to be at the same height as the RG2's
-    (0 for the RG2, measured in 'setup --tool soft' by touching the table)."""
+    """Extra flange height needed so this tool's tips sit where the RG2's would.
+    Zero for the RG2. 'setup --tool soft' measures it by touching the table."""
     return float((setup or {}).get("tool_z_offset", 0.0))
  
  
@@ -232,7 +208,7 @@ def configure(args):
     TOOL = args.tool
     if TOOL == "soft":
         if args.cubes:
-            die("The soft gripper is only used for cans. Use:  --cans --tool soft   (and  --cubes  with the RG2)")
+            die("The soft gripper is for cans only. Use --cans --tool soft (cubes need the RG2).")
         ENABLE_CUBES, ENABLE_CAN = False, True
     elif args.cubes or args.cans:
         ENABLE_CUBES, ENABLE_CAN = args.cubes, args.cans
@@ -240,7 +216,7 @@ def configure(args):
     SETUP_FILE, CAN_OPEN_PROGRAM, CAN_CLOSE_PROGRAM = t["setup"], t["can_open"], t["can_close"]
     CAN_CLEARANCE_MIN = t["can_clearance"]
     what = " and ".join(n for n, on in (("cubes", ENABLE_CUBES), ("cans", ENABLE_CAN)) if on)
-    print(f"Tool: {TOOL.upper()} - handling {what} - positions in {SETUP_FILE}")
+    print(f"Tool: {TOOL.upper()}, handling {what}, positions from {SETUP_FILE}")
  
  
 def rotvec_to_R(rv):
@@ -248,10 +224,10 @@ def rotvec_to_R(rv):
  
  
 def tool_down(rv):
-    return float(rotvec_to_R(rv)[:, 2] @ np.array([0, 0, -1.0]))     # 1.0 = pointing straight down
+    return float(rotvec_to_R(rv)[:, 2] @ np.array([0, 0, -1.0]))     # 1.0 means straight down
  
  
-# UR5e kinematics (standard DH). Used to recover which TCP the taught poses were recorded with.
+# UR5e kinematics (standard DH). Used to work out which TCP the taught poses were recorded with.
 _DH_A = [0, -0.425, -0.3922, 0, 0, 0]
 _DH_D = [0.1625, 0, 0, 0.1333, 0.0997, 0.0996]
 _DH_ALPHA = [math.pi / 2, 0, 0, math.pi / 2, -math.pi / 2, 0]
@@ -269,7 +245,7 @@ def fk_flange(q):
  
  
 def tcp_offset_from(pose, q):
-    """TCP offset (flange -> TCP) that the robot had active when it reported `pose` at joint angles `q`."""
+    """Flange-to-TCP offset that was active when the robot reported `pose` at joints `q`."""
     T_tcp = np.eye(4)
     T_tcp[:3, :3], T_tcp[:3, 3] = rotvec_to_R(pose[3:]), pose[:3]
     off = np.linalg.inv(fk_flange(q)) @ T_tcp
@@ -277,7 +253,7 @@ def tcp_offset_from(pose, q):
  
  
 def tilt_deg(rv):
-    """Angle between the tool's pointing direction and straight down."""
+    """Angle between the tool axis and straight down."""
     return math.degrees(math.acos(max(-1.0, min(1.0, tool_down(rv)))))
  
  
@@ -323,7 +299,7 @@ def to_base(us, vs, zs, K, T):
  
  
 def ray_plane(u, v, K, T, plane_z):
-    """Where the camera ray through pixel (u, v) meets the horizontal plane z = plane_z (robot base frame)."""
+    """Point where the camera ray through pixel (u, v) hits the plane z = plane_z."""
     fx, fy, cx, cy = K
     origin = T[:3, 3]
     direction = (T[:3, :3] * np.array([(u - cx) / fx, (v - cy) / fy, 1.0])).sum(axis=1)
@@ -336,7 +312,7 @@ def ray_plane(u, v, K, T, plane_z):
 def estimate_table_z(depth, K, T, roi, known=None):
     if TABLE_Z_OVERRIDE is not None:
         return TABLE_Z_OVERRIDE, 1.0
-    if known is not None:                       # measured during 'calibrate'
+    if known is not None:                       # measured during calibration
         return known, 1.0
     x0, y0, w, h = roi
     x1, y1 = min(x0 + w, depth.shape[1]), min(y0 + h, depth.shape[0])
@@ -355,7 +331,7 @@ def estimate_table_z(depth, K, T, roi, known=None):
  
  
 def reach_ring_pixels(K, T, z, radius):
-    """Pixels of the circle `radius` m around the robot base axis at height z, for drawing the reach limit."""
+    """Pixels of a circle of `radius` m around the base axis at height `z`, used to draw the reach limit."""
     fx, fy, cx, cy = K
     a = np.linspace(-math.pi, math.pi, 240)
     pts = np.stack([radius * np.cos(a), radius * np.sin(a), np.full_like(a, z)])
@@ -370,7 +346,7 @@ def reach_ring_pixels(K, T, z, radius):
  
  
 def project(K, T, point):
-    """Pixel (u, v) where a robot-frame point appears in the image, or None if it is behind the camera."""
+    """Pixel (u, v) of a robot-frame point, or None if it is behind the camera."""
     fx, fy, cx, cy = K
     Tcb = np.linalg.inv(T)
     c = Tcb[:3, :3] @ np.array(point, float) + Tcb[:3, 3]
@@ -385,19 +361,19 @@ def in_box(pixel, roi):
  
  
 def find_cans(depth, K, T, roi):
-    """Tall objects in the workspace, found from depth. Returns detections like detect() with color "can".
- 
-    Every depth pixel is turned into a robot-frame height above the table (the table height is measured from
-    the same depth image, so this works with flange-level calibrations too). Pixels higher than CAN_SEG_MIN
-    form the can's outline. That outline is the upright part of a cylinder from CAN_SEG_MIN to its top, which is
-    symmetric about its own centre, so (as for the cubes) the outline's centroid is the image of that centre."""
+    """Find tall objects in the workspace from depth. Results look like detect()'s, with color "can".
+
+    Every depth pixel is converted to a height above the table. The table height is taken from the depth
+    image, so this also works with a flange-level calibration. Points higher than CAN_SEG_MIN make up
+    the outline of the can. A standing cylinder seen this way is symmetric about its axis, so, as with
+    the cubes, the outline centroid is where the centre of the can appears in the image."""
     table, conf = estimate_table_z(depth, K, T, roi)
     if table is None:
         return []
     x0, y0, w, h = roi
     x1, y1 = min(x0 + w, depth.shape[1]), min(y0 + h, depth.shape[0])
     x0, y0 = max(x0, 0), max(y0 - CAN_ROI_EXTRA_PX, 0)
-    vs, us = np.mgrid[y0:y1:2, x0:x1:2]                       # every 2nd pixel is plenty
+    vs, us = np.mgrid[y0:y1:2, x0:x1:2]                       # every second pixel is enough
     z = depth[vs, us]
     ok = (z > 0.2) & (z < 3.0)
     height = np.full(z.shape, -1.0)
@@ -407,8 +383,8 @@ def find_cans(depth, K, T, roi):
     px, py = np.full(z.shape, np.nan), np.full(z.shape, np.nan)
     px[ok], py[ok] = xyz[0], xyz[1]
     band = (height > CAN_SEG_MIN) & (height < CAN_HEIGHT + 0.05)
-    # Depth edges give "flying pixels" halfway between a near and a far object; leave them out so they
-    # cannot join two objects together.
+    # Depth edges between a near and a far object produce 'flying' pixels.
+    # Remove them so they can't join two objects into one.
     zz = np.where(ok, z, np.nan)
     edge = np.zeros(z.shape, bool)
     for dy, dx in ((0, 1), (1, 0)):
@@ -420,8 +396,8 @@ def find_cans(depth, K, T, roi):
     cans = []
     if band.sum() < 20:
         return cans
-    # Group the tall points by where they really are on the table (1 cm grid, top view), not by whether they
-    # touch in the image: a can and a box behind it can touch in the picture but are 20 cm apart in reality.
+    # Cluster tall points by where they really are on the table (1 cm grid, top view).
+    # A can and a box can overlap in the image while being 20 cm apart.
     bx, by = px[band], py[band]
     gx, gy = np.floor((bx - bx.min()) / 0.01).astype(int), np.floor((by - by.min()) / 0.01).astype(int)
     counts = np.zeros((gy.max() + 1, gx.max() + 1), np.int32)
@@ -438,14 +414,14 @@ def find_cans(depth, K, T, roi):
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, KERNEL)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         c = max(contours, key=cv2.contourArea)
-        full = cv2.convexHull(c) * 2 + np.array([x0, y0])      # back to full-resolution pixels; hull fills holes
+        full = cv2.convexHull(c) * 2 + np.array([x0, y0])      # back to full resolution, the hull fills holes
         area = cv2.contourArea(full)
         if not CAN_MIN_AREA <= area <= CAN_MAX_AREA:
             continue
         sel = group_img == g
         tallest = np.percentile(height[sel], 95)
         if tallest < CAN_MIN_HEIGHT:
-            continue                                              # not tall enough: some other object
+            continue                                              # too short to be a can
         m = cv2.moments(full)
         cans.append({"color": "can", "contour": full.astype(np.int32), "area": area, "height": float(tallest),
                      "depth_xy": np.array([np.nanmedian(px[sel]), np.nanmedian(py[sel])]),
@@ -454,18 +430,18 @@ def find_cans(depth, K, T, roi):
  
  
 def locate(image, depth, K, T, roi, table_z, setup=None, height_check=True):
-    """Detect blocks and give each one a position in robot-base coordinates.
- 
-    A cube is centrally symmetric, so the centroid of its silhouette is the image of its centre.
-    The centre sits BLOCK_SIZE/2 above the table, so intersecting the camera ray with that plane
-    gives the centre without relying on noisy depth."""
+    """Detect the objects and work out where each one is relative to the robot base.
+
+    A cube is symmetric, so the centroid of its outline is the image of its centre. That centre is
+    BLOCK_SIZE/2 above the table, so intersecting the camera ray with that plane gives the position
+    without relying on noisy depth."""
     blocks = []
     zones = drop_zones(setup) if setup else []
     locate.ignored = 0
-    locate.dropped = []                                          # tall objects not treated as cans, and why
+    locate.dropped = []                                          # tall objects that were rejected as cans
     locate.ring = reach_ring_pixels(K, T, table_z + BLOCK_SIZE / 2, REACH_MIN)
     cans = find_cans(depth, K, T, roi) if ENABLE_CAN and depth is not None else []
-    cubes = [b for b in (detect(image, roi) if ENABLE_CUBES else [])   # colour print on a can is not a cube
+    cubes = [b for b in (detect(image, roi) if ENABLE_CUBES else [])   # coloured print on a can is not a cube
              if not any(cv2.pointPolygonTest(c["contour"], (float(b["pixel"][0]), float(b["pixel"][1])), False) >= 0
                         for c in cans)]
     for b in cans + cubes:
@@ -476,22 +452,20 @@ def locate(image, depth, K, T, roi, table_z, setup=None, height_check=True):
             continue
         if is_can and math.hypot(p[0], p[1]) < ROBOT_IGNORE_RADIUS:
             locate.dropped.append((p, "next to the robot base"))
-            continue                                              # the robot's own base / arm
+            continue                                              # robot base
         if is_can and np.linalg.norm(p[:2] - b["depth_xy"]) > CAN_DEPTH_AGREE:
             locate.dropped.append((p, f"depth puts it {np.linalg.norm(p[:2] - b['depth_xy']) * 100:.0f} cm away"))
-            continue                                              # depth says it is somewhere else entirely:
-                                                                  # something far behind the workspace
+            continue                                              # the depth says it is somewhere else, away from the workspace
         if is_can and not in_box(project(K, T, [p[0], p[1], table_z]), roi):
             locate.dropped.append((p, "stands outside the workspace box"))
-            continue                                              # its foot is outside the workspace box:
-                                                                  # background (frames, people), not a can
+            continue                                              # its foot is outside the box (background, people), so not a can
         if any(np.linalg.norm(p[:2] - z) < PLACE_ZONE_RADIUS for z in zones):
-            locate.ignored += 1                                   # already sorted / inside a drop zone
+            locate.ignored += 1                                   # already sorted
             continue
         b["xyz"], b["note"], b["table_z"] = p, "", table_z
         b["grasp_z"] = (table_z + can_grip_height(setup) if is_can
                         else max(float(p[2]) + TCP_Z_OFFSET, table_z + MIN_TCP_HEIGHT))
-        if height_check and not is_can:   # needs depth to agree with the calibration (not the case for flange-level poses)
+        if height_check and not is_can:   # needs depth that matches the calibration (flange-level poses skip this)
             mask = np.zeros(depth.shape, np.uint8)
             cv2.drawContours(mask, [b["contour"]], -1, 255, -1)
             vs, us = np.nonzero(mask)
@@ -525,7 +499,7 @@ def locate(image, depth, K, T, roi, table_z, setup=None, height_check=True):
             if d < need:
                 crowded = d if crowded is None else min(crowded, d)
         roomy = CAN_CLEARANCE_MIN + 0.02 if b["color"] == "can" else CLEARANCE
-        b["tight"] = b["clear"] < roomy                  # pickable, but only after the roomier ones
+        b["tight"] = b["clear"] < roomy                  # still pickable, but roomier ones go first
         if not b["note"] and crowded is not None:
             b["note"] = f"too close ({crowded * 100:.1f}cm)"
         b["ok"] = b["note"] == ""
@@ -537,7 +511,7 @@ def draw(image, blocks, chosen=None, banner=None):
     if CAL_PIXEL_HULL is not None:
         cv2.polylines(out, [CAL_PIXEL_HULL.astype(np.int32)], True, (255, 255, 0), 1, cv2.LINE_AA)
     ring = getattr(locate, "ring", None)
-    if ring is not None and len(ring) > 1:            # blocks inside this orange curve are too close to the robot
+    if ring is not None and len(ring) > 1:            # anything inside the orange circle is too close to the robot
         cv2.polylines(out, [ring], False, (0, 140, 255), 2, cv2.LINE_AA)
     if banner is not None or CAL_PIXEL_HULL is not None:
         h = out.shape[0]
@@ -545,7 +519,7 @@ def draw(image, blocks, chosen=None, banner=None):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
     for b in blocks:
         u, v = int(b["pixel"][0]), int(b["pixel"][1])
-        if b["color"] == "can":                       # label above the can so cube labels do not cover it
+        if b["color"] == "can":                       # label cans at the top so cube labels don't cover it
             v = int(b["contour"][:, 0, 1].min()) - 22
         col = (0, 255, 0) if b["ok"] else (0, 0, 255)
         if b is chosen:
@@ -599,10 +573,10 @@ class Camera:
 def get_roi(image, reselect=False):
     if os.path.exists(ROI_FILE) and not reselect:
         return tuple(json.load(open(ROI_FILE)))
-    roi = cv2.selectROI("Drag a box around the blocks' workspace, then ENTER", image, showCrosshair=False)
+    roi = cv2.selectROI("draw a box around the blocks' workspace, then ENTER", image, showCrosshair=False)
     cv2.destroyAllWindows()
     if roi[2] == 0 or roi[3] == 0:
-        die("No workspace selected.")
+        die("You didn't select a workspace.")
     roi = tuple(int(v) for v in roi)
     save_json(ROI_FILE, roi)
     return roi
@@ -610,14 +584,14 @@ def get_roi(image, reselect=False):
  
 # ============================================================== robot
 def place_poses(setup, color, n, rv):
-    """(point above the drop, drop pose) for the n-th block of a colour (n = 0 for the first)."""
+    """Return (hover pose, drop pose) for block number n of a colour, counting from 0."""
     px, py, pz = setup["place"][color][:3]
     px, py, pz = px + PLACE_STEP[0] * n, py + PLACE_STEP[1] * n, pz + PLACE_STEP[2] * n
     return [px, py, pz + PLACE_HOVER, *rv], [px, py, pz, *rv]
  
  
 def can_slot(setup, n):
-    """(x, y, z) of the n-th can place: the taught place, then further out along the line from the base."""
+    """(x, y, z) of can place n: the taught spot first, then further out along the line from the base."""
     x, y, z = setup["place"]["can"][:3]
     r = math.hypot(x, y)
     ux, uy = (x / r, y / r) if r > 1e-6 else (1.0, 0.0)
@@ -625,22 +599,22 @@ def can_slot(setup, n):
  
  
 def can_poses(setup, n, rv):
-    """(above, release, clear) poses for the n-th can.
-    Bin mode (current setups): every can is let go at the taught drop point over the bin.
-    Row mode (older setups): the taught pose has the fingers at grip height around a standing can, and further
-    cans go in a row; heights are worked out relative to it."""
+    """Return (above, release, clear) poses for can number n.
+    Bin mode (current setup): every can is released at the taught point over the bin.
+    Row mode (older setup files): the taught point is the grip height around an upright can, the cans are
+    set down in a line and all heights are worked out from that point."""
     if setup.get("can_bin"):
         x, y, z = setup["place"]["can"][:3]
         return [x, y, z + CAN_DROP_HOVER, *rv], [x, y, z, *rv], [x, y, z + CAN_DROP_HOVER, *rv]
     sx, sy, sz = can_slot(setup, n)
     tip = can_grip_height(setup) - tool_offset(setup)            # fingertip height above the table when gripping
-    carry = sz + CAN_HEIGHT + CAN_CARRY_CLEARANCE                # carried can's bottom clears standing cans
-    clear = sz + (CAN_HEIGHT - tip) + CAN_TOP_CLEARANCE           # empty fingers above the placed can's top
+    carry = sz + CAN_HEIGHT + CAN_CARRY_CLEARANCE                # a carried can clears the standing ones
+    clear = sz + (CAN_HEIGHT - tip) + CAN_TOP_CLEARANCE           # empty gripper clears the can lid
     return [sx, sy, carry, *rv], [sx, sy, sz + CAN_RELEASE_LIFT, *rv], [sx, sy, clear, *rv]
  
  
 def drop_zones(setup):
-    """(x, y) of every drop position; detections near them are things already sorted."""
+    """(x, y) of every drop point. Anything detected near one has already been sorted."""
     zones = [np.array(setup["place"][c][:2]) for c in COLORS if c in setup["place"]]
     if ENABLE_CAN and "can" in setup["place"]:
         zones += [np.array(can_slot(setup, n)[:2]) for n in range(1 if setup.get("can_bin") else MAX_CANS)]
@@ -648,7 +622,7 @@ def drop_zones(setup):
  
  
 def shoulder_distance(p):
-    """Straight-line distance from the UR5e shoulder joint to a point (rough reach check)."""
+    """Straight-line distance from the UR5e shoulder joint to a point, as a rough reach test."""
     return math.sqrt(p[0] ** 2 + p[1] ** 2 + (p[2] - _DH_D[0]) ** 2)
  
  
@@ -665,8 +639,8 @@ def drop_problem(color, n, what, pose):
  
  
 def drop_reach_warning(p, above=None):
-    """Offline check right after a drop position is taught. Returns a message, or '' if it looks fine.
-    `above` = how far above the taught point the arm must also reach (default: a full cube stack)."""
+    """Quick check right after a drop position is taught. Returns a warning, or '' if it looks fine.
+    `above` is how far over the point the arm must also reach (default: a full stack of cubes)."""
     above = PLACE_HOVER + PLACE_STEP[2] * (MAX_STACK - 1) if above is None else above
     top = [p[0], p[1], p[2] + above]
     if shoulder_distance(top) > DROP_REACH_MAX:
@@ -678,18 +652,18 @@ def drop_reach_warning(p, above=None):
  
  
 class Dashboard:
-    """Minimal UR Dashboard client (port 29999), used to run the gripper .urp programs."""
+    """Small client for the UR Dashboard server (port 29999), used to run the gripper .urp programs."""
  
     def __init__(self, ip, port=29999, timeout=10):
         self.sock = socket.create_connection((ip, port), timeout=timeout)
-        self._line()                                              # greeting
+        self._line()                                              # greeting line
  
     def _line(self):
         buf = b""
         while not buf.endswith(b"\n"):
             chunk = self.sock.recv(1)
             if not chunk:
-                raise ConnectionError("Dashboard connection closed")
+                raise ConnectionError("Lost the Dashboard connection")
             buf += chunk
         return buf.decode(errors="replace").strip()
  
@@ -701,31 +675,31 @@ class Dashboard:
         return self.cmd("is in remote control").strip().lower() == "true"
  
     def run_program(self, name, max_seconds=None):
-        """Run a .urp once. It is stopped after max_seconds, so a program that loops forever is harmless."""
+        """Run a .urp program once. It is stopped after max_seconds, so a looping program does no harm."""
         max_seconds = GRIPPER_SECONDS if max_seconds is None else max_seconds
         stem = os.path.splitext(name)[0].lower()
         reply = self.cmd(f"load {name}")
         if not reply.lower().startswith("loading program"):
-            raise RuntimeError(f"Could not load '{name}' on the robot: {reply}")
+            raise RuntimeError(f"Robot could not load '{name}': {reply}")
         t0 = time.time()
         while stem not in self.cmd("get loaded program").lower():
             if time.time() - t0 > 10:
-                raise RuntimeError(f"'{name}' did not finish loading")
+                raise RuntimeError(f"Timed out loading '{name}'")
             time.sleep(0.2)
         reply = self.cmd("play")
         if not reply.lower().startswith("starting program"):
-            raise RuntimeError(f"Could not start '{name}': {reply} (is the pendant in Remote Control mode?)")
+                raise RuntimeError(f"'{name}' did not start: {reply} (is the pendant in Remote Control mode?)")
         t0, seen = time.time(), False
         while True:
             running = "true" in self.cmd("running").lower()
             seen = seen or running
             if seen and not running:
-                return                                            # the program ended by itself
+                return                                            # program ended on its own
             if not seen and time.time() - t0 > 2.5:
-                return                                            # very short program, already finished
+                return                                            # very short program, already done
             if time.time() - t0 > max_seconds:
-                print(f"   '{name}' was still running after {max_seconds:.0f} s - stopping it.")
-                self.cmd("stop")                                  # loops forever / slower than expected
+                print(f"   '{name}' still running after {max_seconds:.0f} s, stopping it.")
+                self.cmd("stop")                                  # looping forever or slower than expected
                 time.sleep(0.3)
                 return
             time.sleep(0.1)
@@ -741,7 +715,7 @@ class Robot:
     def __init__(self, ip, control=True, tcp=None, check_tcp=True):
         from rtde_receive import RTDEReceiveInterface
         self.ip, self.tcp, self.check_tcp = ip, tcp, check_tcp
-        self.last_program = None                                   # last gripper program run (open state)
+        self.last_program = None                                   # last gripper program run (tells us how far open it is)
         self.io, self.belt_timer, self.belt_until = None, None, 0.0
         self.belt_lock = threading.Lock()
         self.recv = RTDEReceiveInterface(ip)
@@ -750,7 +724,7 @@ class Robot:
         try:
             self.check_ready()
             if control:
-                self.dash.cmd("stop")        # a control script left over from an earlier run would block the registers
+                self.dash.cmd("stop")        # a control script left from an earlier run would hold the registers
                 time.sleep(0.5)
                 self._connect_ctrl()
         except Exception:
@@ -759,11 +733,11 @@ class Robot:
  
     def check_ready(self):
         if self.recv.getRobotMode() != 7:
-            raise RuntimeError("Robot is not RUNNING. Power on and release the brakes on the pendant.")
+            raise RuntimeError("Robot is not RUNNING. Power it on and release the brakes on the pendant.")
         if self.recv.getSafetyMode() not in (1, 2):
-            raise RuntimeError("Robot is in a protective/emergency stop. Clear it on the pendant first.")
+            raise RuntimeError("Robot is in a protective or emergency stop. Clear it on the pendant.")
         if not self.dash.remote():
-            raise RuntimeError("Switch the pendant to Remote Control (top right corner) and try again.")
+            raise RuntimeError("Set the pendant to Remote Control (top right) and try again.")
  
     def _drop_ctrl(self):
         if self.ctrl is not None:
@@ -778,8 +752,8 @@ class Robot:
             self.ctrl = None
  
     def _connect_ctrl(self):
-        """Connect the control script and set the TCP the taught poses were recorded with.
-        (Loading a .urp program can change the robot's active TCP, so this is done after every gripper action.)"""
+        """Start the control script and set the TCP that the taught poses used.
+        Loading a .urp can change the active TCP, so this runs again after every gripper action."""
         from rtde_control import RTDEControlInterface
         for attempt in (1, 2):
             try:
@@ -789,16 +763,16 @@ class Robot:
                 if "already in use" not in str(err):
                     raise
                 if attempt == 1:
-                    print("RTDE registers are busy - stopping any leftover script on the robot and retrying...")
+                    print("RTDE registers busy. Stopping any leftover script and trying again...")
                     self.dash.cmd("stop")
                     time.sleep(3)
                     continue
                 raise RuntimeError(
-                    "The robot says its RTDE registers are in use. Check, in this order:\n"
-                    "  1. No other terminal/program is connected to the robot (another run of this script, a URCap, ...).\n"
-                    "  2. Pendant: Installation > Fieldbus - disable EtherNet/IP (and PROFINET / MODBUS if enabled), "
-                    "then save the installation.\n"
-                    "  3. If it still fails: restart the robot (power off and on), then run again.") from err
+                    "RTDE registers are still in use. Check these in order:\n"
+                    "  1. Nothing else is connected to the robot (another copy of this script, a URCap, ...).\n"
+                    "  2. On the pendant, go to Installation > Fieldbus, disable EtherNet/IP (also PROFINET / MODBUS "
+                    "if on) and save the installation.\n"
+                    "  3. Still failing? Power the robot off and on, then run again.") from err
         try:
             if self.tcp is None:
                 return
@@ -810,15 +784,15 @@ class Robot:
             except AttributeError:
                 return
             if max(abs(a - b) for a, b in zip(active[:3], self.tcp[:3])) > 0.02:
-                raise RuntimeError(f"The robot did not accept the TCP {np.round(self.tcp[:3], 3).tolist()} "
+                raise RuntimeError(f"Robot rejected TCP {np.round(self.tcp[:3], 3).tolist()} "
                                    f"(it reports {np.round(active[:3], 3).tolist()}). Not moving. "
-                                   f"Use --no-tcp-check only if you are sure the TCP is right.")
+                                   f"Only use --no-tcp-check if you are sure the TCP is correct.")
         except Exception:
-            self._drop_ctrl()                       # never leave a control script running on a failure
+            self._drop_ctrl()                       # don't leave a control script running after a failure
             raise
  
     def gripper(self, program):
-        """Run a .urp gripper program. The RTDE control script must not be running meanwhile."""
+        """Run a .urp gripper program. The RTDE control script has to be stopped while it runs."""
         if self.ctrl is not None:
             self._drop_ctrl()
             time.sleep(0.5)
@@ -837,24 +811,24 @@ class Robot:
     def _belt(self, on):
         with self.belt_lock:
             if not self._io().setStandardDigitalOut(CONVEYOR_OUTPUT, bool(on)):
-                print(f"   Warning: could not switch DO{CONVEYOR_OUTPUT} {'on' if on else 'off'}.")
+                print(f"   Warning: couldn't turn DO{CONVEYOR_OUTPUT} {'on' if on else 'off'}.")
  
     def start_conveyor(self, seconds=CONVEYOR_SECONDS):
-        """Switch the conveyor on now and off again after `seconds`, without making the robot wait."""
+        """Turn the belt on now and off after `seconds`. The robot does not wait for it."""
         if self.belt_timer is not None:
             self.belt_timer.cancel()
         self._belt(True)
         self.belt_until = time.time() + seconds
-        print(f"   Conveyor on for {seconds:.0f} s (DO{CONVEYOR_OUTPUT}).")
+        print(f"   Conveyor running for {seconds:.0f} s (DO{CONVEYOR_OUTPUT}).")
         self.belt_timer = threading.Timer(seconds, self._belt, args=(False,))
         self.belt_timer.daemon = True
         self.belt_timer.start()
  
     def wait_conveyor(self):
-        """Never put a block onto a belt that is still moving."""
+        """Block until the belt has stopped, so nothing is placed on a moving belt."""
         left = self.belt_until - time.time()
         if left > 0:
-            print(f"   Waiting {left:.1f} s for the conveyor to stop...")
+            print(f"   Waiting {left:.1f} s for the belt to stop...")
             time.sleep(left + 0.2)
  
     def stop_conveyor(self):
@@ -868,8 +842,8 @@ class Robot:
                 pass
  
     def open_for(self, program):
-        """Make sure the gripper is opened with `program` (the cube and can programs open to different widths).
-        Called while the arm is still at HOME, before it moves towards the object."""
+        """Open the gripper with `program` if it wasn't the last one run (cubes and cans open to different
+        widths). Called while the arm is still at HOME, before it heads to the object."""
         if self.last_program != program:
             self.gripper(program)
  
@@ -879,7 +853,7 @@ class Robot:
     def movel(self, pose, slow=False):
         speed, acc = (SPEED_SLOW, ACC_SLOW) if slow else (SPEED_FAST, ACC_FAST)
         if not self.ctrl.moveL([float(v) for v in pose], speed, acc):
-            raise RuntimeError("moveL failed (protective stop or unreachable pose)")
+            raise RuntimeError("moveL failed (protective stop or pose out of reach)")
  
     def movej(self, q):
         if not self.ctrl.moveJ([float(v) for v in q], JOINT_SPEED, JOINT_ACC):
@@ -894,8 +868,8 @@ class Robot:
             raise RuntimeError(f"{what} cannot be reached")
  
     def check_drops(self, setup):
-        """Check every drop position (and the point above it, for up to MAX_STACK stacked blocks) before
-        the arm moves, so a bad drop position is reported by colour instead of halfway through a pick."""
+        """Check each drop position, and the points above it for up to MAX_STACK blocks, before the arm moves.
+        A bad position is then reported by colour instead of failing halfway through a pick."""
         rv = grip_rotvec(setup["home_pose"][3:])
         problems = []
         for color in (COLORS if ENABLE_CUBES else ()):
@@ -923,21 +897,21 @@ class Robot:
                     continue
                 break
         if problems:
-            raise RuntimeError("Some drop positions cannot be used:\n" + "\n".join(problems) +
-                               "\nRe-teach them with:  ./run_sorting.sh setup --drops" +
-                               (" --tool soft" if TOOL == "soft" else "") + "   (keeps the workspace box and HOME)")
+            raise RuntimeError("These drop positions can't be used:\n" + "\n".join(problems) +
+                               "\nTeach them again with:  ./run_sorting.sh setup --drops" +
+                               (" --tool soft" if TOOL == "soft" else "") + "   (workspace box and HOME are kept)")
         parts = ([f"{', '.join(COLORS)} (checked for stacks of {MAX_STACK})"] if ENABLE_CUBES else []) + \
                 ([("the can bin" if setup.get("can_bin") else f"the can ({MAX_CANS} places)")] if ENABLE_CAN else [])
-        print("Drop positions OK for " + " and ".join(parts) + ".")
+        print("Drop positions are fine for " + " and ".join(parts) + ".")
  
     def validate_cycle(self, poses, color, n_placed):
         for pose, what in poses:
             try:
-                self.validate(pose, what)             # nothing moves unless the whole cycle is valid
+                self.validate(pose, what)             # nothing moves unless every pose in the cycle is valid
             except RuntimeError as err:
                 if "drop" in what or "can place" in what or "release" in what:
                     raise RuntimeError(drop_problem(color, n_placed, what, pose) +
-                                       "\nRe-teach it with:  ./run_sorting.sh setup --drops") from err
+                                       "\nTeach it again with:  ./run_sorting.sh setup --drops") from err
                 raise
  
     def pick_and_place(self, block, table_z, setup, n_placed):
@@ -951,7 +925,7 @@ class Robot:
         color = block["color"]
         on_belt = CONVEYOR_ENABLED and color == CONVEYOR_COLOR
         if on_belt:
-            n_placed = 0                                       # the belt takes each block away: never stack
+            n_placed = 0                                       # the belt carries each block away, so never stack
         above, down = [x, y, z_travel, *rv], [x, y, z_grasp, *rv]
         p_hover, p_down = place_poses(setup, color, n_placed, rv)
         p_travel = [p_hover[0], p_hover[1], max(z_travel, p_hover[2]), *rv]
@@ -977,8 +951,8 @@ class Robot:
         self.movej(setup["home_q"])
  
     def pick_and_place_can(self, can, table_z, setup, n_placed):
-        """Fingers come down over the can top, close at grip height, lift the can so its bottom clears other
-        cans, carry it to the next free place in the can row, set it down, let go and rise above it."""
+        """Come down over the top of the can, close at grip height, lift until the bottom clears other cans,
+        then take it to the bin (or the next place in the row), release and rise."""
         x, y, _ = (float(v) for v in can["xyz"])
         x, y = x + GRIP_X_OFFSET, y + GRIP_Y_OFFSET
         rv = grip_rotvec(setup["home_pose"][3:])
@@ -1007,7 +981,7 @@ class Robot:
         self.movej(setup["home_q"])
  
     def hover_over(self, block, setup):
-        """Move to just above where the program believes the block is, wait, go home. No gripping."""
+        """Move just above where the block is thought to be, wait, then go home. Does not grip."""
         x, y, _ = (float(v) for v in block["xyz"])
         x, y = x + GRIP_X_OFFSET, y + GRIP_Y_OFFSET
         rv = grip_rotvec(setup["home_pose"][3:])
@@ -1022,8 +996,8 @@ class Robot:
         self.validate(pose, "the hover point")
         self.movel(above)
         self.movel(pose)
-        input(f"The gripper is above where the program thinks the {block['color']} object is "
-              f"(x={x:.3f} y={y:.3f}). Look at it from above and from the side - is it over the block? Press Enter to go home...")
+        input(f"Gripper is above the expected position of the {block['color']} object "
+              f"(x={x:.3f} y={y:.3f}). Check from the top and side that it is over the block, then press Enter to go home...")
         self.movej(setup["home_q"])
  
     def stop(self):
@@ -1049,15 +1023,15 @@ class Robot:
  
 # ============================================================== commands
 def solve_extrinsics(pixels, points, K):
-    """Camera pose from pixel observations of points whose robot-base coordinates are known (PnP).
-    Returns T (camera -> base), pixel errors, and errors in mm on the block-centre plane."""
+    """Solve the camera pose (PnP) from pixels of points with known robot-base coordinates.
+    Returns T (camera -> base), pixel errors, errors in mm on the block-centre plane, and that plane's z."""
     fx, fy, cx, cy = K
     cam = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], float)
     obj = np.array(points, np.float64).reshape(-1, 1, 3)
     img = np.array(pixels, np.float64).reshape(-1, 1, 2)
     ok, rvec, tvec = cv2.solvePnP(obj, img, cam, None, flags=getattr(cv2, "SOLVEPNP_SQPNP", cv2.SOLVEPNP_ITERATIVE))
     if not ok:
-        raise RuntimeError("Calibration could not be solved - are the blocks spread out?")
+        raise RuntimeError("Could not solve the calibration. Are the blocks spread out?")
     rvec, tvec = cv2.solvePnPRefineLM(obj, img, cam, None, rvec, tvec)
     T_cb = np.eye(4)
     T_cb[:3, :3], T_cb[:3, 3] = cv2.Rodrigues(rvec)[0], tvec.ravel()
@@ -1073,20 +1047,20 @@ def solve_extrinsics(pixels, points, K):
  
  
 def cmd_calibrate(args):
-    """Camera-to-robot calibration. The camera finds the blocks; you guide the open gripper around each one
-    and the robot reports where it is. No checkerboard needed."""
+    """Calibrate camera to robot. The camera finds the blocks, you guide the open gripper over each one,
+    and the robot reports its position. No checkerboard required."""
     from rtde_receive import RTDEReceiveInterface
     cam = Camera()
     image, _, K = cam.grab()
     roi = get_roi(image)
-    print("\nSpread 8 blocks over the whole workspace (not touching, mixed colours, none stacked).")
-    print("Keep the robot arm out of the camera's view.")
-    input("Press Enter to photograph them...")
+    print("\nPlace 8 blocks across the whole workspace (mixed colours, not touching, not stacked).")
+    print("Keep the arm out of the camera view.")
+    input("Press Enter to take the picture...")
     image, _, K = cam.grab(8)
     cam.close()
     blocks = sorted(detect(image, roi), key=lambda b: (round(b["pixel"][1] / 40), b["pixel"][0]))
     if len(blocks) < 6:
-        die(f"Only {len(blocks)} blocks found - need at least 6 (8 is better). Check the lighting and workspace box.")
+        die(f"Found only {len(blocks)} blocks, need 6 or more (8 is better). Check lighting and the workspace box.")
     view = image.copy()
     for i, b in enumerate(blocks, 1):
         cv2.drawContours(view, [b["contour"]], -1, (0, 255, 0), 2)
@@ -1096,13 +1070,13 @@ def cmd_calibrate(args):
     fix_owner("calibration_blocks.png")
     cv2.imshow(WIN, view)
     cv2.waitKey(500)
-    print(f"\nFound {len(blocks)} blocks, numbered in calibration_blocks.png (also on screen). Do not move them.")
-    print("The pendant needs the gripper fingertip TCP active. Use Free Drive (Local mode).")
+    print(f"\nFound {len(blocks)} blocks. Their numbers are on screen and in calibration_blocks.png. Don't move them.")
+    print("Set the gripper fingertip TCP on the pendant, then use Free Drive (Local mode).")
     recv = RTDEReceiveInterface(args.ip)
     pixels, points, offsets, tilts = [], [], [], []
     for i, b in enumerate(blocks, 1):
-        answer = input(f"Block {i} ({b['color']}): Free Drive the OPEN gripper down over it so the block is "
-                       f"centred between the fingers, then press Enter (type s to skip this block)...")
+        answer = input(f"Block {i} ({b['color']}): Free Drive the OPEN gripper down until the block is "
+                       f"centred between the fingers, then press Enter (s to skip)...")
         if answer.strip().lower() == "s":
             continue
         pixels.append(b["pixel"])
@@ -1112,32 +1086,32 @@ def cmd_calibrate(args):
         tilts.append(tilt_deg(pose[3:]))
     cv2.destroyAllWindows()
     if len(points) < 6:
-        die("Need at least 6 blocks to calibrate.")
+        die("Calibration needs at least 6 blocks.")
     T, px_err, mm_err, zc = solve_extrinsics(pixels, points, K)
     print("\nBlock  pixel error  position error on the table  gripper tilt")
     for i, (e, m, t) in enumerate(zip(px_err, mm_err, tilts), 1):
         print(f"{i:5d}  {e:8.1f} px  {m:8.1f} mm              {t:6.1f} deg")
-    print(f"Average error {np.mean(mm_err):.1f} mm, worst {np.max(mm_err):.1f} mm. "
-          f"Grip height (block centre) = {zc:.3f} m in robot coordinates.")
+    print(f"Mean error {np.mean(mm_err):.1f} mm, max {np.max(mm_err):.1f} mm. "
+          f"Grip height (block centre) = {zc:.3f} m in the robot frame.")
     if np.max(mm_err) > 20:
-        print("Warning: a block was probably not centred in the gripper - consider running calibrate again.")
+        print("Warning: one block was probably off centre in the gripper. Consider calibrating again.")
     if max(tilts) > 4:
-        print(f"Warning: the gripper was tilted up to {max(tilts):.0f} deg. Without a fingertip TCP every degree of tilt "
-              f"shifts the recorded position by about 0.3 cm per 20 cm of gripper length - keep it vertical.")
+        print(f"Warning: gripper tilt reached {max(tilts):.0f} deg. Without a fingertip TCP each degree moves the "
+              f"recorded position about 0.3 cm per 20 cm of gripper length, so keep it vertical.")
     if np.max(mm_err) > 30:
-        if input("The fit is poor (worst error above 30 mm). Save it anyway? (y/N) ").strip().lower() != "y":
-            die("Not saved. Check that each block number matches the block you guided the gripper to, then run calibrate again.")
+        if input("Poor fit (max error over 30 mm). Save anyway? (y/N) ").strip().lower() != "y":
+            die("Nothing saved. Check the block numbers match the blocks you touched, then calibrate again.")
     cover = cv2.contourArea(cv2.convexHull(np.array(pixels, np.float32))) / float(roi[2] * roi[3])
-    print(f"The calibration blocks cover {cover * 100:.0f}% of your workspace box.")
+    print(f"Calibration blocks cover {cover * 100:.0f}% of the workspace box.")
     if cover < 0.35:
-        print("Warning: the blocks were bunched together. Blocks outside their area will be refused (or worse, mis-placed). "
-              "Calibrate again with blocks spread to ALL corners of the area where you want to pick, including close to the robot.")
+        print("Warning: blocks were too close together. Anything outside their area gets refused, or placed wrongly. "
+              "Calibrate again with blocks in ALL corners of the picking area, including near the robot.")
     z_spread = np.ptp(np.array(points)[:, 2])
     if z_spread > 0.02:
-        print(f"Warning: the gripper height varied by {z_spread * 100:.0f} cm between blocks; keep it level next time.")
+        print(f"Warning: gripper height differed by {z_spread * 100:.0f} cm between blocks. Keep it level next time.")
     tcp = [float(v) for v in np.median(np.array(offsets), axis=0)]
     if np.ptp(np.array(offsets)[:, :3], axis=0).max() > 0.01:
-        print("Warning: the TCP seemed to change between blocks - calibrate again with one fixed TCP.")
+        print("Warning: the TCP seems to have changed between blocks. Calibrate again with one fixed TCP.")
     print(f"TCP active during calibration (from the flange): z = {tcp[2]:.3f} m")
     save_json("hand_eye_calibration.json", {"T": T.tolist(), "block_center_z": zc, "intrinsics": list(K),
                                               "tcp_offset": tcp, "errors_mm": [float(v) for v in mm_err],
@@ -1148,14 +1122,14 @@ def cmd_calibrate(args):
  
  
 def cmd_check(args):
-    """Offline report on the saved calibration and the taught HOME pose."""
+    """Report on the saved calibration and taught HOME pose, without moving anything."""
     path = "hand_eye_calibration.json"
     if not os.path.exists(path):
-        die("check needs hand_eye_calibration.json (written by 'calibrate').")
+        die("check needs hand_eye_calibration.json, which 'calibrate' creates.")
     data = json.load(open(path))
     T, K = np.array(data["T"]), data["intrinsics"]
     pixels, points, zc = data["pixels"], data["points"], float(data["block_center_z"])
-    print("Calibration residuals (where the saved calibration puts each block vs where you guided the gripper):")
+    print("Calibration residuals (saved calibration vs where you guided the gripper):")
     print("Block   dx(mm)   dy(mm)   error(mm)")
     dxy = []
     for i, ((u, v), p) in enumerate(zip(pixels, points), 1):
@@ -1183,89 +1157,89 @@ def cmd_check(args):
         if cal:
             print(f"TCP during calibration:            z = {cal[2]:.3f} m")
     if math.hypot(*(data.get("tcp_offset") or [0, 0, 0])[:3]) < 0.05:
-        print("\nNo fingertip TCP was active, so every recorded position is the FLANGE position. A gripper that is a few "
-              "degrees off vertical then lands several cm away from the block. Set the gripper's fingertip TCP on the "
-              "pendant (Installation > TCP), then run setup and calibrate again.")
+        print("\nNo fingertip TCP was active, so the recorded positions are FLANGE positions. A gripper a few degrees "
+              "off vertical then lands several cm from the block. Set the fingertip TCP on the pendant "
+              "(Installation > TCP), then redo setup and calibrate.")
  
  
 def cmd_setup(args):
     from rtde_receive import RTDEReceiveInterface
-    if args.drops:                                   # re-teach only the drop positions
+    if args.drops:                                   # re-teach the drop positions only
         if not os.path.exists(SETUP_FILE):
-            die(f"'{SETUP_FILE}' not found - run setup without --drops first.")
+            die(f"'{SETUP_FILE}' is missing. Run setup without --drops first.")
         setup = json.load(open(SETUP_FILE))
         setup.setdefault("place", {})
-    elif TOOL == "soft":                             # keeps the workspace box the camera already uses
+    elif TOOL == "soft":                             # reuse the workspace box already set for the camera
         if not os.path.exists(ROI_FILE):
-            die("Run  ./run_sorting.sh setup  with the RG2 first (it sets the workspace box).")
+            die("Run  ./run_sorting.sh setup  with the RG2 first, it sets the workspace box.")
     else:
         cam = Camera()
         image, _, _ = cam.grab()
         cam.close()
         get_roi(image, reselect=True)
-        print(f"Workspace saved to {ROI_FILE}.\n")
+        print(f"Saved the workspace to {ROI_FILE}.\n")
     recv = RTDEReceiveInterface(args.ip)
-    print("Teach the robot with Free Drive on the pendant (Local mode). Keep the gripper pointing down.")
+    print("Use Free Drive on the pendant (Local mode) to teach. Keep the gripper pointing down.")
     if not args.drops:
-        input("1) HOME: high above the table, out of the camera's view of the blocks. Press Enter to record...")
+        input("1) HOME: high above the table, out of the camera's view of the blocks. Press Enter to save...")
         pose, q = list(recv.getActualTCPPose()), list(recv.getActualQ())
         if tool_down(pose[3:]) < 0.95:
-            die("The gripper is not pointing straight down at HOME. Teach HOME again.")
+            die("Gripper is not pointing straight down at HOME. Teach it again.")
         setup = {"home_pose": pose, "home_q": q, "place": {}, "tool": TOOL}
     try:
         centre_z = float(json.load(open("hand_eye_calibration.json"))["block_center_z"])
     except (OSError, KeyError, ValueError):
         centre_z = None
-    table_cal = None if centre_z is None else centre_z - BLOCK_SIZE / 2   # flange height = RG2 tips on the table
+    table_cal = None if centre_z is None else centre_z - BLOCK_SIZE / 2   # flange height with the RG2 tips on the table
     if TOOL == "soft" and not args.drops:
         if table_cal is None:
-            die("The soft gripper setup needs hand_eye_calibration.json (made with the RG2).")
+            die("Soft gripper setup needs hand_eye_calibration.json (calibrated with the RG2).")
         while True:
-            input("2) TABLE: lower the OPEN soft gripper straight down until its fingertips just touch the table "
-                  "(anywhere in the workspace). Press Enter to record...")
+            input("2) TABLE: lower the OPEN soft gripper straight down until the fingertips just touch the table "
+                  "(anywhere in the workspace). Press Enter to save...")
             off = float(recv.getActualTCPPose()[2]) - table_cal
             if abs(off) < 0.25:
                 break
-            print(f"   That is {off * 100:.0f} cm from the RG2's table level - check the fingertips touch the table.")
+            print(f"   That is {off * 100:.0f} cm away from the RG2 table level. Are the fingertips touching the table?")
         setup["tool_z_offset"] = off
         print(f"   Soft gripper reaches {abs(off) * 100:.1f} cm {'less far' if off > 0 else 'further'} than the RG2.")
     for color in (COLORS if ENABLE_CUBES else ()):
         while True:
-            input(f"2) DROP position for {color.upper()} blocks: lower the gripper to where a block should be "
-                  f"released (outside the workspace box, 0.3-0.65 m from the base). Press Enter to record...")
+            input(f"2) DROP point for {color.upper()} blocks: lower the gripper to the release point "
+                  f"(outside the workspace box, 0.3-0.65 m from the base). Press Enter to save...")
             p = [float(v) for v in recv.getActualTCPPose()[:3]]
             warning = drop_reach_warning(p)
             if not warning:
                 break
             print(f"   {color.upper()} at x={p[0]:.3f} y={p[1]:.3f} z={p[2]:.3f}: {warning}")
-        print(f"   {color.upper()} recorded: x={p[0]:.3f} y={p[1]:.3f} z={p[2]:.3f} "
+        print(f"   Saved {color.upper()}: x={p[0]:.3f} y={p[1]:.3f} z={p[2]:.3f} "
               f"({math.hypot(p[0], p[1]):.2f} m from the base)")
         setup["place"][color] = p
     if ENABLE_CAN:
         if table_cal is None:
-            die("Teaching the can needs hand_eye_calibration.json (run calibrate first).")
+            die("Run calibrate first, teaching the can needs hand_eye_calibration.json.")
         how = ("lower the OPEN soft gripper over it until the fingers surround the top of the can, where they "
                "should grip" if TOOL == "soft" else
                "lower the OPEN gripper around it to where it should grip (about 3-4 cm below the top, gripper body "
                "clear of the lid)")
-        top_ok = CAN_HEIGHT + 0.02 if TOOL == "soft" else CAN_HEIGHT - 0.01   # soft fingers wrap the top
+        top_ok = CAN_HEIGHT + 0.02 if TOOL == "soft" else CAN_HEIGHT - 0.01   # soft fingers wrap over the top
         while True:
-            input(f"3) CAN GRIP: stand a can upright on the table (anywhere in the workspace) and {how}. "
-                  "Tip: close the gripper from the pendant toolbar to check it holds the can, open it again, then "
-                  "press Enter to record...")
+            input(f"3) CAN GRIP: stand a can upright anywhere in the workspace and {how}. "
+                  "Tip: close the gripper from the pendant toolbar to test the hold, open it again, then "
+                  "press Enter to save...")
             g = [float(v) for v in recv.getActualTCPPose()[:3]]
             grip = g[2] - table_cal                                   # same table and TCP as calibration
             tip = grip - tool_offset(setup)
             if 0.03 < tip < top_ok:
                 break
-            print(f"   The fingertips are {tip * 100:.1f} cm above the table, but the can is only "
+            print(f"   Fingertips are {tip * 100:.1f} cm above the table, but the can is only "
                   f"{CAN_HEIGHT * 100:.1f} cm tall. Lower the open gripper until the fingers are around the can "
-                  f"(the can must stand on the table).")
+                  f"(standing on the table).")
         setup["can_grip_height"] = grip
-        print(f"   Can grip recorded: fingertips {tip * 100:.1f} cm above the table.")
+        print(f"   Saved can grip: fingertips {tip * 100:.1f} cm above the table.")
         while True:
-            input("4) CAN DROP: move the gripper over the bin, to the point where it should let go of a can "
-                  "(held can inside or just above the bin, clear of the bin walls). Press Enter to record...")
+            input("4) CAN DROP: move the gripper over the bin to where it should release the can "
+                  "(can inside or just above the bin, clear of the walls). Press Enter to save...")
             p = [float(v) for v in recv.getActualTCPPose()[:3]]
             warning = drop_reach_warning(p, above=CAN_DROP_HOVER)
             if not warning and math.hypot(p[0], p[1]) < 0.25:
@@ -1275,7 +1249,7 @@ def cmd_setup(args):
             print(f"   CAN DROP at x={p[0]:.3f} y={p[1]:.3f} z={p[2]:.3f}: {warning}")
         setup["place"]["can"] = p
         setup["can_bin"] = True
-        print(f"   CAN DROP recorded: x={p[0]:.3f} y={p[1]:.3f} z={p[2]:.3f} ({math.hypot(p[0], p[1]):.2f} m from the base)")
+        print(f"   Saved CAN DROP: x={p[0]:.3f} y={p[1]:.3f} z={p[2]:.3f} ({math.hypot(p[0], p[1]):.2f} m from the base)")
     save_json(SETUP_FILE, setup)
     print(f"Saved {SETUP_FILE}.")
  
@@ -1290,8 +1264,8 @@ def cmd_detect(args):
     height_check = tcp is None or math.hypot(*tcp[:3]) > 0.05
     table_z, conf = estimate_table_z(depth, K, T, roi, known_z)
     if table_z is None:
-        die("Could not measure the table height. Set TABLE_Z_OVERRIDE.")
-    print(f"Table height in robot frame: {table_z:.3f} m (confidence {conf:.0%}). Q quits, S prints positions.")
+        die("Couldn't measure the table height. Set TABLE_Z_OVERRIDE.")
+    print(f"Table height (robot frame): {table_z:.3f} m, confidence {conf:.0%}. Press Q to quit, S to print positions.")
     while True:
         image, depth, K = cam.grab(1)
         blocks = locate(image, depth, K, T, roi, table_z, setup, height_check)
@@ -1301,7 +1275,7 @@ def cmd_detect(args):
             for b in blocks:
                 print(f"{b['color']:6s} x={b['xyz'][0]:.3f} y={b['xyz'][1]:.3f} z={b['xyz'][2]:.3f}  {b['note']}")
             for p, why in getattr(locate, "dropped", []):
-                print(f"(tall object at x={p[0]:.3f} y={p[1]:.3f} ignored: {why})")
+                print(f"(ignored tall object at x={p[0]:.3f} y={p[1]:.3f}: {why})")
             print()
         elif key == ord("q"):
             break
@@ -1315,10 +1289,10 @@ def cmd_gripper(args):
     if ENABLE_CAN:
         names += (CAN_OPEN_PROGRAM, CAN_CLOSE_PROGRAM, CAN_OPEN_PROGRAM)
     for name in names:
-        print("Running", name)
+        print("Running program", name)
         t0 = time.time()
         robot.dash.run_program(name, CAN_GRIPPER_SECONDS if name in (CAN_OPEN_PROGRAM, CAN_CLOSE_PROGRAM) else None)
-        print(f"   finished after {time.time() - t0:.1f} s")
+        print(f"   done in {time.time() - t0:.1f} s")
         time.sleep(1)
     robot.close()
  
@@ -1326,10 +1300,10 @@ def cmd_gripper(args):
 def cmd_conveyor(args):
     robot = Robot(args.ip, control=False)
     try:
-        print(f"Conveyor test: DO{CONVEYOR_OUTPUT} on for {CONVEYOR_SECONDS:.0f} s...")
+        print(f"Testing conveyor: DO{CONVEYOR_OUTPUT} on for {CONVEYOR_SECONDS:.0f} s...")
         robot.start_conveyor()
         time.sleep(CONVEYOR_SECONDS + 0.5)
-        print("Done (output switched off).")
+        print("Finished, output is off.")
     finally:
         robot.close()
  
@@ -1339,7 +1313,7 @@ def ask(view, auto):
     if auto:
         key = cv2.waitKey(2000) & 0xFF
         return "quit" if key == ord("q") else "skip" if key == ord("n") else "go"
-    print("   Enter/Space = pick this block, N = skip it, Q = quit  (click the image window first)")
+    print("   Enter/Space = pick, N = skip, Q = quit  (click the image window first)")
     while True:
         key = cv2.waitKey(100) & 0xFF
         if key in (13, 10, 32):
@@ -1354,24 +1328,24 @@ def cmd_run(args):
     T, known_z, cal_tcp = load_calibration()
     setup = load_setup()
     if tool_down(setup["home_pose"][3:]) < 0.95:
-        die(f"HOME in {SETUP_FILE} is not pointing down. Run setup again.")
+        die(f"HOME in {SETUP_FILE} isn't pointing down, run setup again.")
     setup_tcp = tcp_offset_from(setup["home_pose"], setup["home_q"])
     if TCP_OFFSET is not None:
         tcp = TCP_OFFSET
     else:
-        tcp = setup_tcp if TOOL == "soft" else (cal_tcp or setup_tcp)   # each tool runs with the TCP it was taught with
+        tcp = setup_tcp if TOOL == "soft" else (cal_tcp or setup_tcp)   # each tool uses the TCP it was taught with
         if TOOL != "soft" and cal_tcp is not None and max(abs(a - b) for a, b in zip(cal_tcp[:3], setup_tcp[:3])) > 0.01:
-            die(f"'setup' and 'calibrate' were recorded with different TCPs "
-                f"(z = {setup_tcp[2]:.3f} m vs {cal_tcp[2]:.3f} m). Run both again with the same TCP active.")
+            die(f"'setup' and 'calibrate' used different TCPs "
+                f"(z = {setup_tcp[2]:.3f} m vs {cal_tcp[2]:.3f} m). Redo both with the same TCP active.")
     if math.hypot(*tcp[:3]) > 0.4:
-        die(f"The recovered TCP offset {np.round(tcp[:3], 3).tolist()} is implausible. Run setup again.")
-    print(f"TCP used for all moves (offset from the flange, m): x={tcp[0]:.3f} y={tcp[1]:.3f} z={tcp[2]:.3f}")
+        die(f"TCP offset {np.round(tcp[:3], 3).tolist()} doesn't look right, run setup again.")
+    print(f"TCP for all moves (from the flange, m): x={tcp[0]:.3f} y={tcp[1]:.3f} z={tcp[2]:.3f}")
     flange_mode = math.hypot(*tcp[:3]) < 0.05
     if flange_mode:
-        print("Note: your poses were recorded with the TCP at the flange. That is consistent, so it works,\n"
-              "      but everything (heights too) refers to the flange, not the fingertips.\n"
-              "      The depth-based height check is switched off in this mode.")
-    cam = Camera()                                     # camera first: a start-up failure never touches the robot
+        print("Note: the poses were taught with the TCP at the flange. It works because it is consistent,\n"
+              "      but all values, heights included, refer to the flange and not the fingertips.\n"
+              "      The depth height check is off in this mode.")
+    cam = Camera()                                     # camera first, so a camera failure never touches the robot
     image, _, _ = cam.grab()
     roi = get_roi(image)
     robot = None
@@ -1379,14 +1353,14 @@ def cmd_run(args):
         robot = Robot(args.ip, tcp=tcp, check_tcp=not args.no_tcp_check)
         open(LOCK_FILE, "w").close()
         fix_owner(LOCK_FILE)
-        robot.check_drops(setup)                     # report a bad drop position before anything moves
+        robot.check_drops(setup)                     # report bad drop positions before anything moves
         if CONVEYOR_ENABLED and ENABLE_CUBES and not args.hover:
-            robot._belt(False)                       # belt off to start with
+            robot._belt(False)                       # start with the belt off
         if not args.hover:
-            print("Opening the gripper...")
+            print("Opening gripper...")
             robot.gripper(OPEN_PROGRAM if ENABLE_CUBES else CAN_OPEN_PROGRAM)
         if max(abs(a - b) for a, b in zip(robot.q(), setup["home_q"])) > 0.05:
-            input("The robot will now move to HOME. Keep the e-stop in reach and press Enter...")
+            input("Robot will move to HOME. Keep the e-stop within reach and press Enter...")
             robot.movej(setup["home_q"])
         time.sleep(1.0)
         names = (list(COLORS) if ENABLE_CUBES else []) + (["can"] if ENABLE_CAN else [])
@@ -1397,23 +1371,23 @@ def cmd_run(args):
             if table_z is None:
                 table_z, conf = estimate_table_z(depth, K, T, roi, known_z)
                 if table_z is None or conf < 0.2:
-                    raise RuntimeError("Could not measure the table height reliably. Set TABLE_Z_OVERRIDE.")
+                    raise RuntimeError("Table height reading is not reliable. Set TABLE_Z_OVERRIDE.")
                 if flange_mode and known_z is not None:
-                    print(f"Grip height from calibration (flange level): {known_z + BLOCK_SIZE / 2:.3f} m")
+                    print(f"Grip height from calibration (flange): {known_z + BLOCK_SIZE / 2:.3f} m")
                 else:
-                    print(f"Table height in robot frame: {table_z:.3f} m (confidence {conf:.0%})")
+                    print(f"Table height (robot frame): {table_z:.3f} m, confidence {conf:.0%}")
             blocks = locate(image, depth, K, T, roi, table_z, setup, not flange_mode)
             if locate.ignored and not shown_ignored:
-                print(f"Ignoring {locate.ignored} block(s) lying within {PLACE_ZONE_RADIUS * 100:.0f} cm of a drop position.")
+                print(f"Skipping {locate.ignored} block(s) within {PLACE_ZONE_RADIUS * 100:.0f} cm of a drop position.")
                 shown_ignored = True
-            if last is not None:                      # did the previous pick work?
+            if last is not None:                      # did the last pick work?
                 tol = CAN_SAME_SPOT if last["color"] == "can" else 0.025
                 if any(b["color"] == last["color"] and np.linalg.norm(b["xyz"][:2] - last["xyz"][:2]) < tol
                        for b in blocks):
                     key = (last["color"], round(last["xyz"][0] / 0.03), round(last["xyz"][1] / 0.03))
                     fails[key] = fails.get(key, 0) + 1
                     placed[last["color"]] -= 1
-                    print(f"   The {last['color']} {'can' if last['color'] == 'can' else 'block'} is still there - the pick failed.")
+                    print(f"   Pick failed, the {last['color']} {'can' if last['color'] == 'can' else 'block'} has not moved.")
                     if fails[key] >= 2:
                         skipped.append(last["xyz"][:2])
                 last = None
@@ -1422,19 +1396,19 @@ def cmd_run(args):
                 if b["ok"] and any(np.linalg.norm(b["xyz"][:2] - s) < tol for s in skipped):
                     b["ok"], b["note"] = False, "skipped"
             if not blocks:
-                print("No blocks left in the workspace.")
+                print("Workspace is empty.")
                 break
             candidates = [b for b in blocks if b["ok"]]
             if not candidates:
-                print("Blocks remain but none can be picked:")
+                print("Some blocks are left but none can be picked:")
                 for b in blocks:
                     print(f"  {b['color']} at {b['xyz'][0]:.3f},{b['xyz'][1]:.3f}: {b['note']}")
                 break
-            pool = [b for b in candidates if b["color"] == "can"] or candidates   # cans first: tallest obstacle,
-            roomy = [b for b in pool if not b["tight"]]                         # and they hide cubes behind them
+            pool = [b for b in candidates if b["color"] == "can"] or candidates   # cans first: they are the tallest obstacle
+            roomy = [b for b in pool if not b["tight"]]                         # and can hide cubes behind them
             chosen = max(roomy or pool, key=lambda b: b["clear"])
             if not roomy:
-                print("   Only tightly packed blocks are left - the gripper fingers have little room.")
+                print("   Only tightly packed blocks left, not much room for the fingers.")
             x, y, z = chosen["xyz"]
             print(f"Next: {chosen['color']} {'' if chosen['color'] == 'can' else 'block '}at x={x:.3f} y={y:.3f} z={z:.3f}")
             decision = ask(draw(image, blocks, chosen, f"PICK {chosen['color']}"), args.auto)
@@ -1451,13 +1425,13 @@ def cmd_run(args):
             placed[chosen["color"]] += 1
             last = chosen
             time.sleep(1.0)
-        print("Done. Placed:", ", ".join(f"{c}={n}" for c, n in placed.items()))
+        print("Finished. Placed:", ", ".join(f"{c}={n}" for c, n in placed.items()))
         if robot.ctrl is not None and max(abs(a - b) for a, b in zip(robot.q(), setup["home_q"])) > 0.05:
             robot.movej(setup["home_q"])
         if os.path.exists(LOCK_FILE):
             os.remove(LOCK_FILE)
     except KeyboardInterrupt:
-        print("\nStopped by user.")
+        print("\nStopped by the user.")
         if robot:
             robot.stop()
         raise
@@ -1472,19 +1446,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["calibrate", "check", "setup", "detect", "gripper", "conveyor", "run"])
     parser.add_argument("--ip", default=ROBOT_IP)
-    parser.add_argument("--auto", action="store_true", help="run: do not ask before each pick")
-    parser.add_argument("--no-tcp-check", action="store_true", help="run: do not verify the TCP on the robot")
-    parser.add_argument("--hover", action="store_true", help="run: only hover above each block, no gripping")
-    parser.add_argument("--reselect", action="store_true", help="detect: choose the workspace box again")
-    parser.add_argument("--drops", action="store_true", help="setup: re-teach only the drop positions")
-    parser.add_argument("--cubes", action="store_true", help="handle the cubes (RG2)")
-    parser.add_argument("--cans", action="store_true", help="handle the cans")
-    parser.add_argument("--tool", choices=sorted(TOOLS), default="rg2", help="gripper on the robot (default rg2)")
+    parser.add_argument("--auto", action="store_true", help="run: pick without asking each time")
+    parser.add_argument("--no-tcp-check", action="store_true", help="run: skip the TCP check on the robot")
+    parser.add_argument("--hover", action="store_true", help="run: hover over each block without gripping")
+    parser.add_argument("--reselect", action="store_true", help="detect: redraw the workspace box")
+    parser.add_argument("--drops", action="store_true", help="setup: teach only the drop positions again")
+    parser.add_argument("--cubes", action="store_true", help="sort the cubes (RG2)")
+    parser.add_argument("--cans", action="store_true", help="sort the cans")
+    parser.add_argument("--tool", choices=sorted(TOOLS), default="rg2", help="gripper fitted (default rg2)")
     args = parser.parse_args()
     if args.command != "calibrate" and args.command != "check":
         configure(args)
     elif args.tool != "rg2":
-        die("Calibrate (and check) with the RG2 mounted.")
+        die("Fit the RG2 to calibrate or check.")
     code = 0
     try:
         {"calibrate": cmd_calibrate, "check": cmd_check, "setup": cmd_setup, "detect": cmd_detect, "gripper": cmd_gripper,
@@ -1500,4 +1474,3 @@ def main():
  
 if __name__ == "__main__":
     main()
- 
