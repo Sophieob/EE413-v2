@@ -1,8 +1,6 @@
 #!/bin/bash
 # Usage:  ./run_sorting.sh run          (or setup / detect / gripper, plus --auto)
-# Runs sort_blocks.py with sudo (needed for the RealSense on macOS) and retries the intermittent
-# camera start-up failure. It retries ONLY when the robot was never connected (.robot_active absent),
-# so a crash during a pick is never restarted automatically.
+
 cd "$(dirname "$0")" || exit 1
 PY="$(which python3)"
 rm -f .robot_active
